@@ -521,6 +521,7 @@ mha_varlen_fwd(at::Tensor &q,  // total_q x num_heads x head_size, total_q := \s
                std::optional<at::Tensor> &seqused_k, // b. If given, only this many elements of each batch element's keys are used.
                std::optional<const at::Tensor> &leftpad_k_, // batch_size
                std::optional<at::Tensor> &block_table_, // batch_size x max_num_blocks_per_seq
+               std::optional<at::Tensor> &block_table_sparse_, // batch_size x max_num_blocks_per_seq
                std::optional<at::Tensor> &alibi_slopes_, // num_heads or b x num_heads
                int max_seqlen_q,
                const int max_seqlen_k,
@@ -554,9 +555,11 @@ mha_varlen_fwd(at::Tensor &q,  // total_q x num_heads x head_size, total_q := \s
     CHECK_DEVICE(cu_seqlens_k);
 
     at::Tensor block_table;
+    at::Tensor block_table_sparse;
     const bool paged_KV = block_table_.has_value();
     if (paged_KV) {
         block_table = block_table_.value();
+        block_table_sparse = block_table_sparse_.value();
         CHECK_DEVICE(block_table);
         TORCH_CHECK(block_table.dtype() == torch::kInt32, "block_table must have dtype torch.int32");
         TORCH_CHECK(block_table.stride(-1) == 1, "block_table must have contiguous last dimension");
@@ -691,6 +694,8 @@ mha_varlen_fwd(at::Tensor &q,  // total_q x num_heads x head_size, total_q := \s
     if (paged_KV) {
         params.block_table = block_table.data_ptr<int>();
         params.block_table_batch_stride = block_table.stride(0);
+        params.block_table_sparse = block_table_sparse.data_ptr<int>();
+        params.block_table_sparse_stride = block_table_sparse.stride(0);
         params.k_batch_stride = k.stride(0);
         params.v_batch_stride = v.stride(0);
     }
@@ -1211,6 +1216,8 @@ mha_fwd_kvcache(at::Tensor &q,                 // batch_size x seqlen_q x num_he
                 std::optional<const at::Tensor> &cache_batch_idx_, // indices to index into the KV cache
                 std::optional<const at::Tensor> &leftpad_k_, // batch_size
                 std::optional<at::Tensor> &block_table_, // batch_size x max_num_blocks_per_seq
+                std::optional<at::Tensor> &block_table_sparse_, // batch_size x max_num_blocks_per_seq
+                std::optional<at::Tensor> &block_table_sparse_index_, // batch_size x max_num_blocks_per_seq
                 std::optional<at::Tensor> &alibi_slopes_, // num_heads or batch_size x num_heads
                 std::optional<at::Tensor> &out_,             // batch_size x seqlen_q x num_heads x head_size
                 const float softmax_scale,
@@ -1242,13 +1249,22 @@ mha_fwd_kvcache(at::Tensor &q,                 // batch_size x seqlen_q x num_he
     TORCH_CHECK(vcache.stride(-1) == 1, "Input tensor must have contiguous last dimension");
 
     at::Tensor block_table;
+    at::Tensor block_table_sparse;
+    at::Tensor block_table_sparse_index;
     const bool paged_KV = block_table_.has_value();
+    const bool paged_KV_sparse = block_table_sparse_.has_value();
     if (paged_KV) {
         TORCH_CHECK(!cache_batch_idx_.has_value(), "Paged KVcache does not support cache_batch_idx");
         block_table = block_table_.value();
+        
         CHECK_DEVICE(block_table);
         TORCH_CHECK(block_table.dtype() == torch::kInt32, "block_table must have dtype torch.int32");
         TORCH_CHECK(block_table.stride(-1) == 1, "block_table must have contiguous last dimension");
+    }
+
+    if (paged_KV_sparse) {
+        block_table_sparse =block_table_sparse_.value();
+        block_table_sparse_index =block_table_sparse_index_.value();
     }
 
     const auto sizes = q.sizes();
@@ -1446,6 +1462,14 @@ mha_fwd_kvcache(at::Tensor &q,                 // batch_size x seqlen_q x num_he
         params.block_table = block_table.data_ptr<int>();
         params.block_table_batch_stride = block_table.stride(0);
     }
+
+    if (paged_KV_sparse) {
+        params.block_table_sparse = block_table_sparse.data_ptr<int>();
+        params.block_table_sparse_index = block_table_sparse_index.data_ptr<int>();
+        params.block_table_sparse_stride = block_table_sparse.stride(0);
+        params.page_block_num = block_table_sparse.size(1);
+    }
+    
     params.page_block_size = page_block_size;
 
 

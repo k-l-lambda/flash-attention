@@ -521,8 +521,12 @@ inline __device__ void compute_attn_1rowblock_splitkv(const Params &params, cons
     using ElementO = std::conditional_t<!Split, Element, ElementAccum>;
 
     const BlockInfo</*Varlen=*/!Is_even_MN> binfo(params, bidb);
-    // if (threadIdx.x == 0 && blockIdx.y == 0 && blockIdx.z == 0) { printf("Is_even_MN = %d, is_cumulativ = %d, seqlen_k_cache = %d, actual_seqlen_k = %d\n", Is_even_MN, params.is_seqlens_k_cumulative, binfo.seqlen_k_cache, binfo.actual_seqlen_k); }
-    // if (threadIdx.x == 0 && blockIdx.y == 1 && blockIdx.z == 0) { printf("params.knew_ptr = %p, seqlen_k_cache + seqlen_knew = %d\n", params.knew_ptr, binfo.seqlen_k_cache + (params.knew_ptr == nullptr ? 0 : params.seqlen_knew)); }
+    //if (threadIdx.x == 0 ){ printf("threadIdx.x = %d,blockIdx.y = %d, blockIdx.z = %d \n",threadIdx.x, blockIdx.y, blockIdx.z); }
+  
+    //printf("Is_even_MN = %d, binfo.actual_seqlen_q = %d,is_cumulativ = %d, seqlen_k_cache = %d, actual_seqlen_k = %d\n", Is_even_MN, binfo.actual_seqlen_q,params.is_seqlens_k_cumulative, binfo.seqlen_k_cache, binfo.actual_seqlen_k);
+    //if (threadIdx.x == 0 && blockIdx.y == 0 && blockIdx.z == 0) { printf(" binfo.actual_seqlen_q = %d,is_cumulativ = %d, seqlen_k_cache = %d, actual_seqlen_k = %d\n", binfo.actual_seqlen_q, params.is_seqlens_k_cumulative, binfo.seqlen_k_cache, binfo.actual_seqlen_k); }
+    //if (threadIdx.x == 0 && blockIdx.y == 1 && blockIdx.z == 0) { printf("params.knew_ptr = %p, seqlen_k_cache + seqlen_knew = %d\n", params.knew_ptr, binfo.seqlen_k_cache + (params.knew_ptr == nullptr ? 0 : params.seqlen_knew)); }
+    //if (threadIdx.x == 0 && blockIdx.y == 0 && blockIdx.z == 0) { printf("threadIdx.x = %d,blockIdx.y = %d, blockIdx.z = %d \n",threadIdx.x, blockIdx.y, blockIdx.z);}
     if (m_block * kBlockM >= binfo.actual_seqlen_q) return;
 
     const int n_blocks_per_split = ((params.seqlen_k + kBlockN - 1) / kBlockN + num_n_splits - 1) / num_n_splits;
@@ -534,6 +538,78 @@ inline __device__ void compute_attn_1rowblock_splitkv(const Params &params, cons
         n_block_max = std::min(n_block_max,
                                cute::ceil_div((m_block + 1) * kBlockM + binfo.actual_seqlen_k - binfo.actual_seqlen_q + params.window_size_right, kBlockN));
     }
+    
+    bool need_causal_mask = false;
+
+    if (Is_causal || Is_local) {
+        int q_begin = m_block * kBlockM;
+        int q_end   = (m_block + 1) * kBlockM; // 半开区间
+
+        // page 对齐
+        int page_idx   = q_end / params.page_block_size;
+        int m          = q_end % params.page_block_size;
+        int page_begin = q_begin / params.page_block_size;
+        int page_end   = (q_end - 1) / params.page_block_size;
+
+        int n_block_new = 0;
+        bool covered    = false;
+
+        if (params.block_table_sparse_index != nullptr) {
+            const int *sparse_pages = params.block_table_sparse_index
+                                    + bidh * params.block_table_sparse_stride;
+
+            for (int bi = 0; bi < params.page_block_num; ++bi) {
+                int page_id = sparse_pages[bi];
+
+                // 更新 n_block_new：找到第一个 >= page_idx 的稀疏页位置
+                if (page_id >= page_idx && n_block_new == 0) {
+                    n_block_new = bi;
+                }
+
+                // 判断当前 query 是否被覆盖
+                if (page_id == page_begin) {
+                    covered = true;
+                }
+            }
+
+            if (threadIdx.x == 0 && blockIdx.x == 5 && blockIdx.y == 0 && blockIdx.z == 0) { printf("covered = %d ,n_block_new= %d \n",covered,n_block_new);}
+            
+ 
+
+            // 计算 max_token_pos
+            int max_token_pos;
+            if (m == 0) {
+                max_token_pos = n_block_new * params.page_block_size;
+            } else {
+                max_token_pos = (n_block_new - 1) * params.page_block_size + m;
+            }
+
+            if (threadIdx.x == 0 && blockIdx.x == 5 && blockIdx.y == 0 && blockIdx.z == 0) { printf("kBlockM = %d ,max_token_pos= %d \n",kBlockM,max_token_pos);}
+
+            // 限制 n_block_max：按 kBlockN tile 粒度
+            n_block_max = cute::ceil_div(max_token_pos, kBlockN);
+
+            // 判断是否需要 causal mask
+            need_causal_mask = covered ;
+
+        } else {
+            // dense fallback
+            int max_token_pos = q_end
+                            + binfo.actual_seqlen_k - binfo.actual_seqlen_q
+                            + params.window_size_right;
+
+            n_block_max = min(n_block_max,
+                            cute::ceil_div(max_token_pos, kBlockN));
+
+            // dense 模式保持原有逻辑
+            need_causal_mask = true;
+        }
+    }
+
+    // const bool Is_causal_new = need_causal_mask;
+    if (threadIdx.x == 0 && blockIdx.x == 5 && blockIdx.y == 0 && blockIdx.z == 0) { printf("n_block_max = %d ,need_causal_mask= %d \n",n_block_max,need_causal_mask);}
+ 
+
     if (n_block_min >= n_block_max) {  // This also covers the case where n_block_max <= 0
         // We exit early and write 0 to gOaccum and -inf to gLSEaccum.
         // Otherwise we might read OOB elements from gK and gV,
@@ -581,7 +657,13 @@ inline __device__ void compute_attn_1rowblock_splitkv(const Params &params, cons
 
     // We move K and V to the last block.
     const int bidb_cache = params.cache_batch_idx == nullptr ? bidb : params.cache_batch_idx[bidb];
-    const int *block_table = params.block_table == nullptr ? nullptr : params.block_table + bidb * params.block_table_batch_stride;
+    // const int *block_table = params.block_table_sparse == nullptr ? nullptr : params.block_table_sparse + bidh * params.block_table_sparse_stride;
+    const int *block_table = params.block_table_sparse != nullptr
+        ? params.block_table_sparse + bidh * params.block_table_sparse_stride
+        : (params.block_table != nullptr
+            ? params.block_table + bidb * params.block_table_batch_stride
+            : nullptr);
+
     const int block_table_idx = block_table == nullptr ? 0 : (n_block_max - 1) * kBlockN / params.page_block_size;
     const int block_table_offset = block_table == nullptr ? 0 : (n_block_max - 1) * kBlockN - block_table_idx * params.page_block_size;
     const index_t row_offset_k = block_table == nullptr
@@ -593,6 +675,7 @@ inline __device__ void compute_attn_1rowblock_splitkv(const Params &params, cons
           + (n_block_max - 1) * kBlockN * params.v_row_stride + (bidh / params.h_h_k_ratio) * params.v_head_stride
         : block_table[block_table_idx] * params.v_batch_stride + block_table_offset * params.v_row_stride + (bidh / params.h_h_k_ratio) * params.v_head_stride;
 
+    if (threadIdx.x == 0 && blockIdx.x == 0 && blockIdx.y == 0 && blockIdx.z == 0) { printf("block_table[block_table_idx] = %d ,n_block_max= %d \n",block_table[block_table_idx],n_block_max);}
     Tensor mQ = make_tensor(make_gmem_ptr(reinterpret_cast<Element*>(params.q_ptr) + binfo.q_offset(params.q_batch_stride, params.q_row_stride, bidb)),
                             make_shape(binfo.actual_seqlen_q, params.h, params.d),
                             make_stride(params.q_row_stride, params.q_head_stride, _1{}));
@@ -771,6 +854,8 @@ inline __device__ void compute_attn_1rowblock_splitkv(const Params &params, cons
                     const int block_table_offset_next = (n_block - 1) * kBlockN - block_table_idx_next * params.page_block_size;
                     const int table_diff = block_table[block_table_idx_next] - block_table[block_table_idx_cur];
                     const int offset_diff = block_table_offset_next - block_table_offset_cur;
+                    if (threadIdx.x == 0 && blockIdx.x == 5 && blockIdx.y == 0 && blockIdx.z == 0) { printf("block_table[block_table_idx_next] = %d ,block_table[block_table_idx_cur] = %d \n",block_table[block_table_idx_next],block_table[block_table_idx_cur]);}
+    
                     tVgV.data() = tVgV.data() + table_diff * params.v_batch_stride + offset_diff * params.v_row_stride;
                     tKgK.data() = tKgK.data() + table_diff * params.k_batch_stride + offset_diff * params.k_row_stride;
                 }
@@ -865,6 +950,8 @@ inline __device__ void compute_attn_1rowblock_splitkv(const Params &params, cons
                 const int block_table_offset_cur = (n_block + 1) * kBlockN - block_table_idx_cur * params.page_block_size;
                 const int block_table_idx_next = n_block * kBlockN / params.page_block_size;
                 const int block_table_offset_next = n_block * kBlockN - block_table_idx_next * params.page_block_size;
+                if (threadIdx.x == 0 && blockIdx.x == 5 && blockIdx.y == 0 && blockIdx.z == 0) { printf("tvgv block_table[block_table_idx_next] = %d ,block_table[block_table_idx_cur] = %d \n",block_table[block_table_idx_next],block_table[block_table_idx_cur]);}
+    
                 tVgV.data() = tVgV.data() + (block_table[block_table_idx_next] - block_table[block_table_idx_cur]) * params.v_batch_stride + (block_table_offset_next - block_table_offset_cur) * params.v_row_stride;
             }
             FLASH_NAMESPACE::copy</*Is_even_MN=*/true, Is_even_K>(gmem_tiled_copy_QKV, tVgV, tVsV, tKVcKV, tKVpKV);
@@ -886,9 +973,20 @@ inline __device__ void compute_attn_1rowblock_splitkv(const Params &params, cons
         }
 
 
-        mask.template apply_mask<Is_causal, Is_even_MN>(
-            acc_s, n_block * kBlockN, m_block * kBlockM + (tidx / 32) * 16 + (tidx % 32) / 4, kNWarps * 16
-        );
+        // mask.template apply_mask<Is_causal, Is_even_MN>(
+        //     acc_s, n_block * kBlockN, m_block * kBlockM + (tidx / 32) * 16 + (tidx % 32) / 4, kNWarps * 16
+        // );
+        if(need_causal_mask){
+            mask.template apply_mask<Is_causal, Is_even_MN>(
+                acc_s, n_block * kBlockN, m_block * kBlockM + (tidx / 32) * 16 + (tidx % 32) / 4, kNWarps * 16
+            );
+        }else {
+            mask.template apply_mask<false, Is_even_MN>(
+                acc_s, n_block * kBlockN, m_block * kBlockM + (tidx / 32) * 16 + (tidx % 32) / 4, kNWarps * 16
+            );
+        }
+        
+
 
         FLASH_NAMESPACE::cp_async_wait<0>();
         __syncthreads();
@@ -904,6 +1002,9 @@ inline __device__ void compute_attn_1rowblock_splitkv(const Params &params, cons
                 const int block_table_offset_cur = n_block * kBlockN - block_table_idx_cur * params.page_block_size;
                 const int block_table_idx_next = (n_block - 1) * kBlockN / params.page_block_size;
                 const int block_table_offset_next =(n_block - 1) * kBlockN - block_table_idx_next * params.page_block_size;
+
+                if (threadIdx.x == 0  && blockIdx.x == 5 && blockIdx.y == 0 && blockIdx.z == 0) { printf("tKgK blockIdx.x  = %d, block_table[block_table_idx_next] = %d ,block_table[block_table_idx_cur] = %d \n",blockIdx.x,block_table[block_table_idx_next],block_table[block_table_idx_cur]);}
+    
                 tKgK.data() = tKgK.data() + (block_table[block_table_idx_next] - block_table[block_table_idx_cur]) * params.k_batch_stride + (block_table_offset_next - block_table_offset_cur) * params.k_row_stride;
             }
             FLASH_NAMESPACE::copy</*Is_even_MN=*/true, Is_even_K>(gmem_tiled_copy_QKV, tKgK, tKsK, tKVcKV, tKVpKV);
@@ -971,6 +1072,8 @@ inline __device__ void compute_attn_1rowblock_splitkv(const Params &params, cons
                 const int block_table_offset_cur = n_block * kBlockN - block_table_idx_cur * params.page_block_size;
                 const int block_table_idx_next = (n_block - 1) * kBlockN / params.page_block_size;
                 const int block_table_offset_next = (n_block - 1) * kBlockN - block_table_idx_next * params.page_block_size;
+                
+                if (threadIdx.x == 0  && blockIdx.x == 5 && blockIdx.y == 0 && blockIdx.z == 0) { printf("tKgK blockIdx.x  = %d, block_table[block_table_idx_next] = %d ,block_table[block_table_idx_cur] = %d \n",blockIdx.x,block_table[block_table_idx_next],block_table[block_table_idx_cur]);}
                 tKgK.data() = tKgK.data() + (block_table[block_table_idx_next] - block_table[block_table_idx_cur]) * params.k_batch_stride + (block_table_offset_next - block_table_offset_cur) * params.k_row_stride;
             }
             FLASH_NAMESPACE::copy</*Is_even_MN=*/true, Is_even_K>(gmem_tiled_copy_QKV, tKgK, tKsK, tKVcKV, tKVpKV);

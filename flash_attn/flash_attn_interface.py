@@ -1473,6 +1473,8 @@ def flash_attn_with_kvcache(
     cache_batch_idx: Optional[torch.Tensor] = None,
     cache_leftpad: Optional[torch.Tensor] = None,
     block_table: Optional[torch.Tensor] = None,
+    block_table_sparse: Optional[torch.Tensor] = None,
+    block_table_sparse_index: Optional[torch.Tensor] = None,
     softmax_scale=None,
     causal=False,
     window_size=(-1, -1),  # -1 means infinite context window
@@ -1593,6 +1595,8 @@ def flash_attn_with_kvcache(
         cache_batch_idx,
         cache_leftpad,
         block_table,
+        block_table_sparse,
+        block_table_sparse_index,
         alibi_slopes,
         None,
         softmax_scale,

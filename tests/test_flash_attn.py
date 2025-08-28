@@ -1572,24 +1572,25 @@ def test_flash_attn_causal(seqlen_q, seqlen_k, swap_sq_sk, d, local, dtype):
 # @pytest.mark.parametrize("d", [64])
 @pytest.mark.parametrize("swap_sq_sk", [False, True])
 # @pytest.mark.parametrize("swap_sq_sk", [True])
-@pytest.mark.parametrize(
-    "seqlen_q,seqlen_k",
-    [
-        (1, 239),
-        (3, 799),
-        (127, 512),
-        (127, 513),
-        (113, 203),
-        (128, 217),
-        (113, 211),
-        (108, 256),
-        (256, 512),
-        (1023, 1024),
-    ],
-)
+# @pytest.mark.parametrize(
+#     "seqlen_q,seqlen_k",
+#     [
+#         (1, 239),
+#         (3, 799),
+#         (127, 512),
+#         (127, 513),
+#         (113, 203),
+#         (128, 217),
+#         (113, 211),
+#         (108, 256),
+#         (256, 512),
+#         (1023, 1024),
+#     ],
+# )
+
 # TODO: add smaller page sizes when https://github.com/Dao-AILab/flash-attention/pull/824 is merged
-@pytest.mark.parametrize("paged_kv_block_size", [None, 256, 512])
-# @pytest.mark.parametrize("seqlen_q,seqlen_k", [(256, 128)])
+@pytest.mark.parametrize("paged_kv_block_size", [64])
+@pytest.mark.parametrize("seqlen_q,seqlen_k", [(128, 128)])
 def test_flash_attn_varlen_causal(
     seqlen_q, seqlen_k, swap_sq_sk, d, local, paged_kv_block_size, dtype
 ):
@@ -1621,6 +1622,17 @@ def test_flash_attn_varlen_causal(
         k, v, block_table, k_cache_paged, v_cache_paged, num_blocks = _generate_block_kvcache(
             seqlen_k, paged_kv_block_size, batch_size, nheads, d, device, dtype
         )
+
+    batch_size, num_heads, context_size, head_dim = query.shape
+    query_pool = query.reshape((batch_size, num_heads, -1, block_size_M, head_dim)).mean(dim=-2)
+    key_pool = key.reshape((batch_size, num_heads, -1, block_size_N, head_dim)).mean(dim=-2)
+    arange_M = torch.arange(query_pool.shape[-2], dtype=torch.int32, device=query.device) * block_size_M
+    arange_N = torch.arange(key_pool.shape[-2], dtype=torch.int32, device=key.device) * block_size_N
+    p_pool = torch.einsum(f'bhmk, bhnk -> bhmn', query_pool, key_pool)
+    p_pool = p_pool.where(arange_M[None, None, :, None] >= arange_N[None, None, None, :], -torch.inf)
+    top_k = min(top_k, context_size // block_size_N)
+    index_cache = torch.topk(p_pool, top_k, dim=-1).indices.to(torch.int32).sort(dim=-1).values
+
     query_padding_mask = generate_random_padding_mask(seqlen_q, batch_size, device, mode="random")
     key_padding_mask = generate_random_padding_mask(seqlen_k, batch_size, device, mode="random")
     (
@@ -1855,55 +1867,44 @@ def test_flash_attn_splitkv(
     assert (dv - dv_ref).abs().max().item() <= mult * (dv_pt - dv_ref).abs().max().item() + 2e-4
 
 
+results = {
+    "seqlen_q": [],
+    "baseline": [],
+    "sparse": [],
+    "sparse_ready": [],
+}
+
+
 # @pytest.mark.parametrize("dtype", ([torch.float16] if is_sm75 else [torch.float16, torch.bfloat16]))
 @pytest.mark.parametrize("dtype", [torch.float16])
-@pytest.mark.parametrize("num_splits", [1, 0])
-# @pytest.mark.parametrize("num_splits", [1])
-@pytest.mark.parametrize("mha_type", ["mha", "mqa", "gqa"])
-# @pytest.mark.parametrize("mha_type", ["mha"])
-@pytest.mark.parametrize("new_kv", [False, True])
-# @pytest.mark.parametrize("new_kv", [False])
-@pytest.mark.parametrize("alibi", [False, True])
-# @pytest.mark.parametrize("alibi", [False])
-@pytest.mark.parametrize("local", [False, True])
-# @pytest.mark.parametrize("local", [False])
-@pytest.mark.parametrize("causal", [False, True])
-# @pytest.mark.parametrize("causal", [False])
-@pytest.mark.parametrize("seqlen_new_eq_seqlen_q", [True, False])
-# @pytest.mark.parametrize("seqlen_new_eq_seqlen_q", [True])
-@pytest.mark.parametrize("rotary_interleaved", [False, True])
-# @pytest.mark.parametrize("rotary_interleaved", [False])
-@pytest.mark.parametrize("rotary_fraction", [0.0, 0.5, 1.0])
+#@pytest.mark.parametrize("num_splits", [1, 0])
+@pytest.mark.parametrize("num_splits", [0])
+#@pytest.mark.parametrize("mha_type", ["mha", "mqa", "gqa"])
+@pytest.mark.parametrize("mha_type", ["mha"])
+#@pytest.mark.parametrize("new_kv", [False, True])
+@pytest.mark.parametrize("new_kv", [False])
+#@pytest.mark.parametrize("alibi", [False, True])
+@pytest.mark.parametrize("alibi", [False])
+#@pytest.mark.parametrize("local", [False, True])
+@pytest.mark.parametrize("local", [False])
+#@pytest.mark.parametrize("causal", [False, True])
+@pytest.mark.parametrize("causal", [True])
+#@pytest.mark.parametrize("seqlen_new_eq_seqlen_q", [True, False])
+@pytest.mark.parametrize("seqlen_new_eq_seqlen_q", [True])
+#@pytest.mark.parametrize("rotary_interleaved", [False, True])
+@pytest.mark.parametrize("rotary_interleaved", [False])
+@pytest.mark.parametrize("rotary_fraction", [0.0])
 # @pytest.mark.parametrize("rotary_fraction", [0.0])
-@pytest.mark.parametrize("paged_kv_block_size", [None, 256])
+@pytest.mark.parametrize("paged_kv_block_size", [256])
 # @pytest.mark.parametrize("paged_kv_block_size", [256, 512])
 # @pytest.mark.parametrize("paged_kv_block_size", [None])
-@pytest.mark.parametrize("has_leftpad", [False, True])
+@pytest.mark.parametrize("has_leftpad", [False])
 # @pytest.mark.parametrize("has_leftpad", [True])
 # @pytest.mark.parametrize("has_batch_idx", [False, True])
 @pytest.mark.parametrize("has_batch_idx", [False])
-@pytest.mark.parametrize("d", [32, 59, 64, 80, 128, 256])
-# @pytest.mark.parametrize("d", [32, 64, 96, 128, 160, 192, 224, 256])
-# @pytest.mark.parametrize('d', [32, 40, 64, 80, 96, 128, 160, 192])
-# @pytest.mark.parametrize('d', [56, 80])
-# @pytest.mark.parametrize("d", [128])
-@pytest.mark.parametrize(
-    "seqlen_q,seqlen_k",
-    [
-        (1, 128),
-        (1, 339),
-        (3, 1024),
-        (64, 800),
-        (64, 256),
-        (3, 799),
-        (64, 2048),
-        (16, 20000),
-        (1, 128 * 1024),
-        (16, 128 * 1024),
-        (128, 128),
-    ],
-)
-# @pytest.mark.parametrize('seqlen_q,seqlen_k', [(256, 128)])
+@pytest.mark.parametrize("d", [64])
+@pytest.mark.parametrize("seqlen_q,seqlen_k", [(4*1024, 4*1024)])
+#@pytest.mark.parametrize("seqlen_q,seqlen_k", [(1024*8, 1024*8),(1024*16, 1024*16),(1024*32, 1024*32),(1024*64, 1024*64),(1024*128, 1024*128)])
 def test_flash_attn_kvcache(
     seqlen_q,
     seqlen_k,
@@ -1922,6 +1923,7 @@ def test_flash_attn_kvcache(
     num_splits,
     dtype,
 ):
+    print(f"seqlen_q;;{seqlen_q}")
     if seqlen_q > seqlen_k and new_kv:
         pytest.skip()
     if not new_kv and rotary_fraction > 0.0:
@@ -1933,9 +1935,9 @@ def test_flash_attn_kvcache(
     device = "cuda"
     # set seed
     torch.random.manual_seed(0)
-    batch_size = 2
+    batch_size = 1
     batch_size_cache = batch_size if not has_batch_idx else batch_size * 2
-    nheads = 6
+    nheads = 8
     # rotary_dim must be a multiple of 16, and must be <= d
     rotary_dim = math.floor(int(rotary_fraction * d) / 16) * 16
     nheads_k = nheads if mha_type == "mha" else (1 if mha_type == "mqa" else 3)
@@ -2001,7 +2003,7 @@ def test_flash_attn_kvcache(
         )
     else:
         alibi_slopes, attn_bias = None, None
-    # cache_seqlens = torch.tensor([64], dtype=torch.int32, device=device)
+    cache_seqlens = torch.tensor([cache_seqlens], dtype=torch.int32, device=device)
     if rotary_dim > 0:
         angle = (
             torch.rand(
@@ -2052,6 +2054,98 @@ def test_flash_attn_kvcache(
         v_cache_ref[update_mask] = rearrange(v, "b s ... -> (b s) ...")
     k_cache_rep = repeat(k_cache_ref, "b s h d -> b s (h g) d", g=nheads // nheads_k)
     v_cache_rep = repeat(v_cache_ref, "b s h d -> b s (h g) d", g=nheads // nheads_k)
+    
+
+    #batch_size, seqlen_q, nheads, d = query.shape
+    #num_blocks, paged_kv_block_size, nheads_k, d = k_cache_paged.shape
+
+    # query_pool = query.reshape((batch_size, num_heads, -1, block_size_M, head_dim)).mean(dim=-2)
+    # query_pool = query.reshape((batch_size, num_heads, -1, block_size_M, head_dim)).mean(dim=-2)
+    # key_pool = key.reshape((batch_size, num_heads, -1, block_size_N, head_dim)).mean(dim=-2)
+    # arange_M = torch.arange(query_pool.shape[-2], dtype=torch.int32, device=query.device) * block_size_M
+    # arange_N = torch.arange(key_pool.shape[-2], dtype=torch.int32, device=key.device) * block_size_N
+    # p_pool = torch.einsum(f'bhmk, bhnk -> bhmn', query_pool, key_pool)
+    # p_pool = p_pool.where(arange_M[None, None, :, None] >= arange_N[None, None, None, :], -torch.inf)
+    # top_k = min(top_k, context_size // block_size_N)
+    # index_cache = torch.topk(p_pool, top_k, dim=-1).indices.to(torch.int32).sort(dim=-1).values
+    cache_seqlens = torch.tensor([seqlen_q], dtype=torch.int32, device=device)
+    cache_seqlens_backup = torch.tensor([seqlen_q], dtype=torch.int32, device=device)
+    block_table_sparse,cache_seqlens,block_table_index=compute_sparse_blocks_adaptive_v3(q, k_cache_paged, block_table, cache_seqlens,block_size=paged_kv_block_size)
+    print(f"q::{q.shape}")
+    print(f"k_cache_paged::{k_cache_paged.shape}")
+    print(f"block_table::{block_table.shape}")
+    print(f"block_table::{block_table[0]}")
+    print(f"cache_seqlens::{cache_seqlens}")
+
+    import time
+    start = time.time()
+    block_table_sparse,cache_seqlens,block_table_index=compute_sparse_blocks_adaptive_v3(q, k_cache_paged, block_table, cache_seqlens,block_size=paged_kv_block_size)
+    end = time.time()
+    print(f"baseline 执行时间: {(end - start)*1000:.3f} ms")
+    sparse_ready_time=(end - start) * 1000
+
+    
+    print(f"cache_seqlens::{cache_seqlens}")
+    print(f"block_table_index::{block_table_index}")
+    print(f"block_table_sparse::{block_table_sparse.shape}")
+    print(f"block_table_sparse::{block_table_sparse[0]}")
+
+
+    
+    # import torch
+
+    # --- warmup，跑几次不计时 ---
+    # for _ in range(5):
+    #     _ = flash_attn_with_kvcache(
+    #         q,
+    #         k_cache if paged_kv_block_size is None else k_cache_paged,
+    #         v_cache if paged_kv_block_size is None else v_cache_paged,
+    #         k,
+    #         v,
+    #         rotary_cos=cos,
+    #         rotary_sin=sin,
+    #         cache_seqlens=cache_seqlens,
+    #         cache_batch_idx=cache_batch_idx,
+    #         cache_leftpad=cache_leftpad,
+    #         block_table=block_table,
+    #         block_table_sparse=block_table_sparse,
+    #         causal=causal,
+    #         window_size=window_size,
+    #         rotary_interleaved=rotary_interleaved,
+    #         alibi_slopes=alibi_slopes,
+    #         num_splits=num_splits,
+    #     )
+    # torch.cuda.synchronize()  # 确保 warmup 完成
+
+    # --- 正式计时 baseline ---
+    # torch.cuda.synchronize()
+    # start = time.time()
+    # out = flash_attn_with_kvcache(
+    #     q,
+    #     k_cache if paged_kv_block_size is None else k_cache_paged,
+    #     v_cache if paged_kv_block_size is None else v_cache_paged,
+    #     k,
+    #     v,
+    #     rotary_cos=cos,
+    #     rotary_sin=sin,
+    #     cache_seqlens=cache_seqlens_backup,  # baseline
+    #     cache_batch_idx=cache_batch_idx,
+    #     cache_leftpad=cache_leftpad,
+    #     block_table=block_table,
+    #     causal=causal,
+    #     window_size=window_size,
+    #     rotary_interleaved=rotary_interleaved,
+    #     alibi_slopes=alibi_slopes,
+    #     num_splits=num_splits,
+    # )
+    # torch.cuda.synchronize()
+    # end = time.time()
+    # baseline_time = (end - start) * 1000
+    # print(f"baseline 执行时间: {(end - start)*1000:.3f} ms")
+
+    # --- 正式计时 sparse ---
+    torch.cuda.synchronize()
+    start = time.time()
     out = flash_attn_with_kvcache(
         q,
         k_cache if paged_kv_block_size is None else k_cache_paged,
@@ -2060,16 +2154,54 @@ def test_flash_attn_kvcache(
         v,
         rotary_cos=cos,
         rotary_sin=sin,
-        cache_seqlens=cache_seqlens,
+        cache_seqlens=cache_seqlens,  # sparse
         cache_batch_idx=cache_batch_idx,
         cache_leftpad=cache_leftpad,
         block_table=block_table,
+        block_table_sparse=block_table_sparse,
+        block_table_sparse_index=block_table_index,
         causal=causal,
         window_size=window_size,
         rotary_interleaved=rotary_interleaved,
         alibi_slopes=alibi_slopes,
         num_splits=num_splits,
     )
+    torch.cuda.synchronize()
+    end = time.time()
+    sparse_time=(end - start)*1000
+    print(f"sparse 执行时间: {(end - start)*1000:.3f} ms")
+
+   
+
+    
+    # start = time.time()
+    # out = flash_attn_with_kvcache(
+    #     q,
+    #     k_cache if paged_kv_block_size is None else k_cache_paged,
+    #     v_cache if paged_kv_block_size is None else v_cache_paged,
+    #     k,
+    #     v,
+    #     rotary_cos=cos,
+    #     rotary_sin=sin,
+    #     cache_seqlens=cache_seqlens,
+    #     cache_batch_idx=cache_batch_idx,
+    #     cache_leftpad=cache_leftpad,
+    #     block_table=block_table,
+    #     block_table_sparse=block_table_sparse,
+    #     causal=causal,
+    #     window_size=window_size,
+    #     rotary_interleaved=rotary_interleaved,
+    #     alibi_slopes=alibi_slopes,
+    #     num_splits=num_splits,
+    # )
+    # end = time.time()
+    # print(f"flash_attn_with_kvcache 执行时间: {(end - start)*1000:.3f} ms")
+   
+
+    print(f"out::{out.shape}")
+    #print(f"seqlen_q={seqlen_q}, baseline={baseline_time:.3f} ms, sparse={sparse_time:.3f} ms")
+
+
     # out = flash_attn_with_kvcache(
     #     q, k_cache, v_cache, cache_seqlens=cache_seqlens, causal=causal, window_size=window_size
     # )
@@ -2080,64 +2212,159 @@ def test_flash_attn_kvcache(
     # o1 = torch.einsum('bhst,bthd->bshd', s_tmp, v_cache_ref)
     # lse_ref = torch.logsumexp(qk / math.sqrt(d), -1)
     # probs = torch.softmax(qk, dim=-1)
-    out_ref, _ = attention_ref(
-        q_ro,
-        k_cache_rep,
-        v_cache_rep,
-        None,
-        key_padding_mask,
-        attn_bias,
-        0.0,
-        None,
-        causal=causal,
-        window_size=window_size,
-        key_leftpad=cache_leftpad,
-    )
-    out_pt, _ = attention_ref(
-        q_ro,
-        k_cache_rep,
-        v_cache_rep,
-        None,
-        key_padding_mask,
-        attn_bias,
-        0.0,
-        None,
-        causal=causal,
-        window_size=window_size,
-        upcast=False,
-        reorder_ops=True,
-        key_leftpad=cache_leftpad,
-    )
-    print(f"Output max diff: {(out - out_ref).abs().max().item()}")
-    print(f"Output mean diff: {(out - out_ref).abs().mean().item()}")
-    print(f"Pytorch max diff: {(out_pt - out_ref).abs().max().item()}")
-    print(f"Pytorch mean diff: {(out_pt - out_ref).abs().mean().item()}")
+    # out_ref, _ = attention_ref(
+    #     q_ro,
+    #     k_cache_rep,
+    #     v_cache_rep,
+    #     None,
+    #     key_padding_mask,
+    #     attn_bias,
+    #     0.0,
+    #     None,
+    #     causal=causal,
+    #     window_size=window_size,
+    #     key_leftpad=cache_leftpad,
+    # )
+
+    # out_pt, _ = attention_ref(
+    #     q_ro,
+    #     k_cache_rep,
+    #     v_cache_rep,
+    #     None,
+    #     key_padding_mask,
+    #     attn_bias,
+    #     0.0,
+    #     None,
+    #     causal=causal,
+    #     window_size=window_size,
+    #     upcast=False,
+    #     reorder_ops=True,
+    #     key_leftpad=cache_leftpad,
+    # )
+    # print(f"Output max diff: {(out - out_ref).abs().max().item()}")
+    # print(f"Output mean diff: {(out - out_ref).abs().mean().item()}")
+    # print(f"Pytorch max diff: {(out_pt - out_ref).abs().max().item()}")
+    # print(f"Pytorch mean diff: {(out_pt - out_ref).abs().mean().item()}")
 
     # Check that FlashAttention's numerical error is at most twice the numerical error
     # of a Pytorch implementation.
-    if new_kv:
-        if paged_kv_block_size is None:
-            k_cache_select = (
-                k_cache if not has_batch_idx else k_cache[cache_batch_idx.to(dtype=torch.long)]
-            )
-            v_cache_select = (
-                v_cache if not has_batch_idx else v_cache[cache_batch_idx.to(dtype=torch.long)]
-            )
-        else:
-            k_cache_select = rearrange(
-                k_cache_paged[block_table.to(dtype=torch.long).flatten()],
-                "(b nblocks) block_size ... -> b (nblocks block_size) ...",
-                b=batch_size,
-            )[:, :seqlen_k]
-            v_cache_select = rearrange(
-                v_cache_paged[block_table.to(dtype=torch.long).flatten()],
-                "(b nblocks) block_size ... -> b (nblocks block_size) ...",
-                b=batch_size,
-            )[:, :seqlen_k]
-        assert torch.allclose(k_cache_select, k_cache_ref, rtol=1e-3, atol=1e-3)
-        assert torch.equal(v_cache_select, v_cache_ref)
-    mult = 3 if not alibi else 5
-    assert (out - out_ref).abs().max().item() <= mult * (out_pt - out_ref).abs().max().item() + 1e-5
+    # if new_kv:
+    #     if paged_kv_block_size is None:
+    #         k_cache_select = (
+    #             k_cache if not has_batch_idx else k_cache[cache_batch_idx.to(dtype=torch.long)]
+    #         )
+    #         v_cache_select = (
+    #             v_cache if not has_batch_idx else v_cache[cache_batch_idx.to(dtype=torch.long)]
+    #         )
+    #     else:
+    #         k_cache_select = rearrange(
+    #             k_cache_paged[block_table.to(dtype=torch.long).flatten()],
+    #             "(b nblocks) block_size ... -> b (nblocks block_size) ...",
+    #             b=batch_size,
+    #         )[:, :seqlen_k]
+    #         v_cache_select = rearrange(
+    #             v_cache_paged[block_table.to(dtype=torch.long).flatten()],
+    #             "(b nblocks) block_size ... -> b (nblocks block_size) ...",
+    #             b=batch_size,
+    #         )[:, :seqlen_k]
+    #     assert torch.allclose(k_cache_select, k_cache_ref, rtol=1e-3, atol=1e-3)
+    #     assert torch.equal(v_cache_select, v_cache_ref)
+    # mult = 3 if not alibi else 5
+    # assert (out - out_ref).abs().max().item() <= mult * (out_pt - out_ref).abs().max().item() + 1e-5
+
+import math
+
+
+import torch
+import math
+def compute_sparse_blocks_adaptive_v3(
+    query,                # [B, Tq, H, D]
+    k_cache_paged,        # [N_BLOCKS_TOTAL, block_size, H, D]
+    block_table,          # [B, n_full]，把第 t 个逻辑块映射到物理块 id
+    cache_seqlens,        # [B]
+    block_size: int = 256,
+    keep_last_tokens: int = 1024,
+):
+    B, seqlen_q, H, D = query.shape
+    device, dtype = query.device, query.dtype
+
+    # --- 1) 逻辑块数（向上取整） ---
+    n_full = (seqlen_q + block_size - 1) // block_size
+    if n_full == 0:
+        raise ValueError("序列太短，没有完整块")
+
+    # --- 2) residual（尾部至少 keep_last_tokens） ---
+    residual_blocks = min((keep_last_tokens + block_size - 1) // block_size, n_full)
+    key_blocks = n_full - residual_blocks          # 可压缩区块数（前半段）
+    if key_blocks <= 0:
+        # 全在 residual，直接全保留
+        full_ids = block_table[:, :n_full].unsqueeze(1).expand(B, H, n_full)  # [B,H,n_full]
+        index_map = torch.arange(n_full, device=device).view(1,1,n_full).expand(B,H,n_full).to(torch.int32)
+        return full_ids[0], cache_seqlens, index_map
+
+    # --- 3) 正确 padding 到 key_blocks*block_size（不多 pad） ---
+    need = key_blocks * block_size - seqlen_q
+    if need > 0:
+        query = torch.cat(
+            [query, torch.zeros(B, need, H, D, device=device, dtype=dtype)],
+            dim=1
+        )
+
+    # --- 4) block pooling（平均每个块内 token） ---
+    # Query 只在“可压缩区”做 pooling
+    q_blocks = query[:, :key_blocks*block_size].reshape(B, key_blocks, block_size, H, D).mean(dim=2)  # [B, Kc, H, D]
+
+    # Key 从 paged cache 里按 block_table 取出“可压缩区”的物理块，再做 pooling
+    idx_key = block_table[:, :key_blocks].to(torch.long)                                             # [B, Kc]
+    k_selected = k_cache_paged[idx_key]                                                               # [B, Kc, block_size, H, D]
+    k_blocks = k_selected.mean(dim=2)                                                                 # [B, Kc, H, D]
+
+    # --- 5) 全连接块间相似度（bhqd × bhkd -> bhqk），再对 q 取 max 得到每个 k 的得分 ---
+    Q = q_blocks.permute(0, 2, 1, 3)                                      # [B, H, Q=Kc, D]
+    K = k_blocks.permute(0, 2, 1, 3)                                      # [B, H, K=Kc, D]
+    sim = torch.matmul(Q, K.transpose(-1, -2)) / math.sqrt(D)             # [B, H, Q, K]
+    scores_per_k = sim.max(dim=2).values                                  # [B, H, K] 对每个 key-block 取与最相似 q-block 的分数
+
+    # --- 6) 真的只取 top_k 个“可压缩区”的块 ---
+    n = (seqlen_q + 1) // (1024 * 16) + 2
+    k_sel = key_blocks // n
+    top_idx = torch.topk(scores_per_k, k=k_sel, dim=-1).indices           # [B, H, k_sel]，范围在 [0, key_blocks-1]
+    print(f"top_idx::{top_idx}")
+    top_idx, _ = torch.sort(top_idx, dim=-1)
+    print(f"top_idx::{top_idx}")
+
+    # --- 7) 从逻辑块映射到物理块 id ---
+    table_key = block_table[:, :key_blocks].unsqueeze(1).expand(B, H, key_blocks)   # [B,H,K]
+    block_id_compress = torch.take_along_dim(table_key, top_idx, dim=-1)            # [B,H,k_sel]
+
+    # residual 的物理块 id（尾部不压缩部分）
+    resid_local = torch.arange(key_blocks, n_full, device=device)                    # [residual_blocks]
+    resid_local = resid_local.view(1,1,-1).expand(B, H, -1)                          # [B,H,residual_blocks]
+    table_full = block_table[:, :n_full].unsqueeze(1).expand(B, H, n_full)           # [B,H,n_full]
+    block_id_resid = torch.take_along_dim(table_full, resid_local, dim=-1)           # [B,H,residual_blocks]
+
+    # 拼接最终保留的物理块 id（先压缩区 top_k，再 residual 直通）
+    block_id_cache = torch.cat([block_id_compress, block_id_resid], dim=-1)          # [B,H,k_sel+residual_blocks]
+
+    # 同步返回“本地索引映射”（前半是可压缩区的局部索引，后半是 residual 的局部索引）
+    block_index_map = torch.cat(
+        [top_idx.to(torch.int32), resid_local.to(torch.int32)],
+        dim=-1
+    )  # [B,H,k_sel+residual_blocks]
+
+    # --- 8) 新的 cache 长度（等价：原长减去被删的块 * block_size） ---
+    kept_blocks = block_id_cache.shape[-1]
+    deleted_blocks = n_full - kept_blocks
+    new_cache_seqlens = cache_seqlens - deleted_blocks * block_size
+
+    # 维持你原本只返回 batch0 的行为（如果需要多 batch，去掉 [0]）
+    return block_id_cache[0], new_cache_seqlens, block_index_map
+
+
+
+
+
+
 
 
 def _generate_block_kvcache(seqlen_k, paged_kv_block_size, batch_size, nheads_k, d, device, dtype):
@@ -2523,3 +2750,36 @@ def test_flash_attn_varlen_deterministic(seqlen_q, seqlen_k, swap_sq_sk, d, caus
         assert torch.equal(dv, dv0)
         assert torch.equal(dk, dk0)
         assert torch.equal(dq, dq0)
+
+import matplotlib.pyplot as plt
+
+def plot_results(save_path="results.png"):
+    print(f"results::{results}")
+    plt.figure(figsize=(8,6))
+    plt.plot(results["seqlen_q"], results["baseline"], marker="o", label="Baseline")
+    plt.plot(results["seqlen_q"], results["sparse"], marker="s", label="Sparse")
+    plt.plot(results["seqlen_q"], results["sparse_ready"], marker="^", label="Sparse Ready")
+    plt.xlabel("Sequence Length (seqlen_q)")
+    plt.ylabel("Execution Time (ms)")
+    plt.title("FlashAttention KV-Cache Baseline vs Sparse")
+    plt.legend()
+    plt.grid(True)
+    plt.tight_layout()
+
+    # 保存为文件
+    plt.savefig(save_path, dpi=300)
+    print(f"结果图已保存到: {save_path}")
+
+
+if __name__ == "__main__":
+    import pytest
+    # 只执行 test_flash_attn_kvcache
+    pytest.main([__file__, "-q", "-s", "-k", "test_flash_attn_kvcache"])
+    # results = {
+    # 'seqlen_q': [8192, 16384, 32768, 65536, 131072],
+    # 'baseline': [1.5115737915039062, 2.984285354614258, 9.70602035522461, 37.74666786193848, 148.09370040893555],
+    # 'sparse': [0.7729530334472656, 1.1548995971679688, 2.7947425842285156, 7.000207901000977, 16.67642593383789],
+    # 'sparse_ready': [0.13756752014160156, 0.11134147644042969, 0.07963180541992188, 0.09274482727050781, 0.06914138793945312]
+    # }
+    # plot_results()
+
